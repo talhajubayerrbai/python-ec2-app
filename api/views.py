@@ -1,23 +1,26 @@
 import time
-from django.http import JsonResponse, HttpResponse
+from django.http import HttpResponse
 from rest_framework.decorators import api_view
+from rest_framework.response import Response
 from .welcome import WELCOME_HTML
 
 _start = time.time()
 
+
 def home(request):
     return HttpResponse(WELCOME_HTML, content_type='text/html')
 
+
 @api_view(['GET'])
 def health(request):
-    return JsonResponse({'status': 'ok', 'uptime': round(time.time() - _start, 1)})
+    return Response({'status': 'ok', 'uptime': round(time.time() - _start, 1)})
+
 
 @api_view(['GET'])
 def api_info(request):
     import os
-    return JsonResponse({
-        'app': 'django',
+    return Response({
+        'app': 'python-ec2-app',
         'version': '1.0.0',
-        'db': 'connected' if os.environ.get('DATABASE_URL') else 'sqlite',
         'env': os.environ.get('APP_ENV', 'development'),
     })
