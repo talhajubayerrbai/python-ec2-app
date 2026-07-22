@@ -1,0 +1,211 @@
+---
+- name: Configure Python EC2 App
+  hosts: app
+  become: true
+  gather_facts: true
+
+  vars:
+    app_dir: /opt/python-ec2-app
+    app_user: appuser
+    python_version: "3.11"
+    gunicorn_port: 8000
+
+  pre_tasks:
+    - name: Wait for SSH to be ready
+      ansible.builtin.wait_for_connection:
+        delay: 5
+        timeout: 120
+
+    - name: Wait for apt lock to be released
+      ansible.builtin.shell: |
+        while fuser /var/lib/dpkg/lock-frontend >/dev/null 2>&1 || fuser /var/lib/apt/lists/lock >/dev/null 2>&1; do
+          sleep 5
+        done
+      changed_when: false
+
+    - name: Update apt cache
+      ansible.builtin.apt:
+        update_cache: true
+        cache_valid_time: 3600
+
+  tasks:
+    # ----------------------------------------------------------------
+    # System packages
+    # acl is required for Ansible's setfacl-based privilege escalation
+    # when become_user is a non-root user (known issue from recovery memory)
+    # ----------------------------------------------------------------
+    - name: Install system dependencies
+      ansible.builtin.apt:
+        name:
+          - python3.11
+          - python3.11-venv
+          - python3.11-dev
+          - python3-pip
+          - nginx
+          - git
+          - curl
+          - acl
+        state: present
+
+    # ----------------------------------------------------------------
+    # App user + directory
+    # ----------------------------------------------------------------
+    - name: Create app user
+      ansible.builtin.user:
+        name: "{{ app_user }}"
+        system: true
+        shell: /bin/bash
+        create_home: true
+
+    - name: Create app directory
+      ansible.builtin.file:
+        path: "{{ app_dir }}"
+        state: directory
+        owner: "{{ app_user }}"
+        group: "{{ app_user }}"
+        mode: "0755"
+
+    # ----------------------------------------------------------------
+    # Application code (copy from CI workspace)
+    # ----------------------------------------------------------------
+    - name: Copy application files
+      ansible.builtin.copy:
+        src: "{{ playbook_dir }}/../"
+        dest: "{{ app_dir }}/"
+        owner: "{{ app_user }}"
+        group: "{{ app_user }}"
+        mode: preserve
+        force: true
+
+    # ----------------------------------------------------------------
+    # Python virtual environment + dependencies
+    # ----------------------------------------------------------------
+    - name: Create Python virtual environment
+      ansible.builtin.command:
+        cmd: python3.11 -m venv "{{ app_dir }}/venv"
+        creates: "{{ app_dir }}/venv/bin/activate"
+      become_user: "{{ app_user }}"
+
+    - name: Install Python dependencies
+      ansible.builtin.pip:
+        requirements: "{{ app_dir }}/requirements.txt"
+        virtualenv: "{{ app_dir }}/venv"
+        virtualenv_python: python3.11
+      become_user: "{{ app_user }}"
+
+    # ----------------------------------------------------------------
+    # .env file with runtime secrets
+    # ----------------------------------------------------------------
+    - name: Write .env file
+      ansible.builtin.template:
+        src: env.j2
+        dest: "{{ app_dir }}/.env"
+        owner: "{{ app_user }}"
+        group: "{{ app_user }}"
+        mode: "0600"
+      no_log: true
+      notify: Restart app
+
+    # ----------------------------------------------------------------
+    # Django setup
+    # ----------------------------------------------------------------
+    - name: Collect static files
+      ansible.builtin.command:
+        cmd: "{{ app_dir }}/venv/bin/python manage.py collectstatic --noinput"
+      args:
+        chdir: "{{ app_dir }}"
+      become_user: "{{ app_user }}"
+      environment:
+        SECRET_KEY: "{{ lookup('env', 'SECRET_KEY') }}"
+        ALLOWED_HOSTS: "{{ lookup('env', 'ALLOWED_HOSTS') }}"
+        DEBUG: "False"
+      changed_when: true
+
+    - name: Run Django migrations
+      ansible.builtin.command:
+        cmd: "{{ app_dir }}/venv/bin/python manage.py migrate --noinput"
+      args:
+        chdir: "{{ app_dir }}"
+      become_user: "{{ app_user }}"
+      environment:
+        SECRET_KEY: "{{ lookup('env', 'SECRET_KEY') }}"
+        ALLOWED_HOSTS: "{{ lookup('env', 'ALLOWED_HOSTS') }}"
+        DEBUG: "False"
+      changed_when: true
+
+    # ----------------------------------------------------------------
+    # Systemd service for Gunicorn
+    # ----------------------------------------------------------------
+    - name: Write systemd unit for app
+      ansible.builtin.template:
+        src: app.service.j2
+        dest: /etc/systemd/system/python-ec2-app.service
+        owner: root
+        group: root
+        mode: "0644"
+      notify:
+        - Reload systemd
+        - Restart app
+
+    - name: Enable and start app service
+      ansible.builtin.systemd:
+        name: python-ec2-app
+        enabled: true
+        state: started
+        daemon_reload: true
+
+    # ----------------------------------------------------------------
+    # Nginx reverse proxy
+    # ----------------------------------------------------------------
+    - name: Write nginx site config
+      ansible.builtin.template:
+        src: nginx.conf.j2
+        dest: /etc/nginx/sites-available/python-ec2-app
+        owner: root
+        group: root
+        mode: "0644"
+      notify: Reload nginx
+
+    - name: Enable nginx site
+      ansible.builtin.file:
+        src: /etc/nginx/sites-available/python-ec2-app
+        dest: /etc/nginx/sites-enabled/python-ec2-app
+        state: link
+      notify: Reload nginx
+
+    - name: Remove default nginx site
+      ansible.builtin.file:
+        path: /etc/nginx/sites-enabled/default
+        state: absent
+      notify: Reload nginx
+
+    - name: Flush handlers before health check
+      ansible.builtin.meta: flush_handlers
+
+    - name: Ensure nginx is enabled and started
+      ansible.builtin.systemd:
+        name: nginx
+        enabled: true
+        state: started
+
+    - name: Wait for app to be available on port 80
+      ansible.builtin.wait_for:
+        host: 127.0.0.1
+        port: 80
+        delay: 3
+        timeout: 60
+
+  handlers:
+    - name: Reload systemd
+      ansible.builtin.systemd:
+        daemon_reload: true
+
+    - name: Restart app
+      ansible.builtin.systemd:
+        name: python-ec2-app
+        state: restarted
+
+    - name: Reload nginx
+      ansible.builtin.systemd:
+        name: nginx
+        state: reloaded

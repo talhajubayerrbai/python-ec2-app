@@ -1,0 +1,22 @@
+[Unit]
+Description=Python EC2 App (Gunicorn)
+After=network.target
+
+[Service]
+Type=simple
+User={{ app_user }}
+Group={{ app_user }}
+WorkingDirectory={{ app_dir }}
+EnvironmentFile={{ app_dir }}/.env
+ExecStart={{ app_dir }}/venv/bin/gunicorn \
+    --workers 2 \
+    --bind 127.0.0.1:{{ gunicorn_port }} \
+    --timeout 60 \
+    --access-logfile - \
+    --error-logfile - \
+    python_ec2_app.wsgi:application
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target
